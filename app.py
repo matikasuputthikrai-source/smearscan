@@ -6,6 +6,7 @@ import datetime
 import io
 import random
 
+import numpy as np
 import requests
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
@@ -28,6 +29,7 @@ MODELS = {
 BOTH = "Both models combined (recommended)"
 NON_PARASITE = {"red blood cell", "leukocyte", "difficult"}
 TILE = 640
+TARGET_CELL = 28  # red-cell diameter (px) the models respond to best, tuned on test images
 
 FACTS = [
     "Malaria is spread by infected female Anopheles mosquitoes carrying Plasmodium parasites.",
@@ -176,6 +178,51 @@ def merge_models(preds):
     return kept + cells
 
 
+def estimate_cell_diameter(img):
+    """Estimate the typical red-blood-cell diameter (px): foreground mask -> fill holes -> median chord length."""
+    w, h = img.size
+    f = min(1.0, 800 / max(w, h))
+    small = img.resize((max(1, int(w * f)), max(1, int(h * f)))) if f < 1 else img
+    a = np.asarray(small.convert("RGB"), dtype=np.float32)
+    lum = a.mean(axis=2)
+    bg = np.median(a[lum >= np.percentile(lum, 85)], axis=0)
+    diff = np.abs(a - bg).sum(axis=2)
+    hist, edges = np.histogram(diff, bins=128)
+    p = hist / max(hist.sum(), 1)
+    c = (edges[:-1] + edges[1:]) / 2
+    w0, m = np.cumsum(p), np.cumsum(p * c)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sb = (m[-1] * w0 - m) ** 2 / (w0 * (1 - w0))
+    if not np.isfinite(sb).any():
+        return None
+    mask = diff > c[np.nanargmax(sb)]
+    # fill holes (pale cell centres): flood the background from the border, anything left is a hole
+    bgimg = Image.fromarray(np.where(mask, 0, 255).astype(np.uint8)).copy()
+    H, W = mask.shape
+    seeds = [(x, 0) for x in range(0, W, 8)] + [(x, H - 1) for x in range(0, W, 8)] + \
+            [(0, y) for y in range(0, H, 8)] + [(W - 1, y) for y in range(0, H, 8)]
+    for s in seeds:
+        if bgimg.getpixel(s) == 255:
+            ImageDraw.floodfill(bgimg, s, 128)
+    filled = np.asarray(bgimg) != 128
+    runs = []
+    for arr in (filled, filled.T):
+        for row in arr:
+            d = np.diff(np.concatenate(([0], row.astype(np.int8), [0])))
+            runs.extend((np.where(d == -1)[0] - np.where(d == 1)[0]).tolist())
+    runs = np.array([r for r in runs if r >= 4])
+    if len(runs) < 20:
+        return None
+    return float(np.median(runs)) / 0.85 / f
+
+
+def auto_scale(img):
+    d = estimate_cell_diameter(img)
+    if not d:
+        return 1.0, None
+    return round(min(3.0, max(0.35, TARGET_CELL / d)), 2), d
+
+
 def summarize(preds):
     counts = {}
     for p in preds:
@@ -271,8 +318,9 @@ with st.sidebar:
         confidence = st.slider("Minimum confidence (%)", 5, 90, 20, 5,
                                help="Higher = fewer but more certain boxes | Lower = finds more but may make more mistakes")
         overlap = st.slider("Overlap (%)", 10, 80, 30, 5, help="Used to remove overlapping boxes")
-        scale = st.select_slider("Resize image before analysis", [0.5, 0.75, 1.0, 1.5, 2.0], value=1.0,
-                                 help="If the AI finds no cells, try resizing so cells look closer to the images the model learned from")
+        scale_opt = st.select_slider("Resize image before analysis", ["Auto", 0.5, 0.75, 1.0, 1.5, 2.0], value="Auto",
+                                     help="Auto measures the cell size and resizes the image so cells match what the models learned from. "
+                                          "Pick a number to override it.")
     st.divider()
     st.markdown("### 💡 Did you know?")
     st.info(random.choice(FACTS))
@@ -341,6 +389,10 @@ with tab_scan:
         img = Image.open(file).convert("RGB")
         bar = st.progress(0.0, text="Starting...")
         try:
+            if scale_opt == "Auto":
+                scale, cell_d = auto_scale(img)
+            else:
+                scale, cell_d = float(scale_opt), estimate_cell_diameter(img)
             work = img if scale == 1.0 else img.resize((int(img.width * scale), int(img.height * scale)))
             ids = [m["id"] for m in MODELS.values()] if model_name == BOTH else [MODELS[model_name]["id"]]
             preds = []
@@ -363,6 +415,7 @@ with tab_scan:
         bar.empty()
         st.session_state["result"] = {
             "img": img, "preds": preds, "model": model_name,
+            "scale": scale, "scale_mode": scale_opt, "cell_d": cell_d,
             "profile": {"age": age, "sex": sex, "fever": fever, "travel": travel, "pregnant": pregnant},
         }
 
@@ -435,6 +488,11 @@ with tab_scan:
                                mime="text/plain", width="stretch")
 
         with st.expander("🔎 Everything the AI detected"):
+            cd = R.get("cell_d")
+            st.caption(
+                (f"Estimated red-cell size: ~{cd:.0f} px · " if cd else "Estimated red-cell size: not measurable · ")
+                + f"Image resized ×{R.get('scale', 1.0)} ({'auto' if R.get('scale_mode') == 'Auto' else 'manual'})"
+            )
             allrows = {}
             for p in R["preds"]:
                 k = (p["class"], p.get("model", "-"))
