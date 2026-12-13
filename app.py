@@ -311,7 +311,7 @@ with st.sidebar:
         st.text_input("Roboflow API key", type="password", key="api_key", help="Paste it, then press Enter")
         if get_api_key():
             st.success("API key added ✓")
-    model_name = st.selectbox("AI model", [BOTH] + list(MODELS.keys()))
+    model_name = st.radio("AI model", [BOTH] + list(MODELS.keys()))
     st.caption("Combines results from both models to reduce missed parasites" if model_name == BOTH
                else MODELS[model_name]["desc"])
     with st.expander("Advanced settings"):
